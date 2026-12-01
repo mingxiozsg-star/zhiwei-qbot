@@ -63,9 +63,16 @@ data class AiConfig(
     val apiKey: String = "",
     val model: String = "gpt-4o-mini",
     val temperature: Double = 0.85,
-    val maxTokens: Int = 400,
+    /**
+     * 单次回复的 token 上限。
+     *
+     * 这里从 400 提到 8192：400 连一段完整 HTML 都装不下，
+     * 模型会被硬截断成三五行，看起来就像「它只会写三行」。
+     * 真正的闲聊长度由提示词控制，不靠这个数字卡。
+     */
+    val maxTokens: Int = 8192,
     val history: Int = 10,
-    val timeoutSec: Int = 60,
+    val timeoutSec: Int = 120,
     val extraPrompt: String = ""
 ) {
     fun toJson(): JSONObject = JSONObject()
@@ -79,16 +86,27 @@ data class AiConfig(
         .put("extraPrompt", extraPrompt)
 
     companion object {
-        fun from(o: JSONObject) = AiConfig(
-            baseUrl = o.str("baseUrl", "https://api.openai.com/v1"),
-            apiKey = o.str("apiKey"),
-            model = o.str("model", "gpt-4o-mini"),
-            temperature = o.dbl("temperature", 0.85),
-            maxTokens = o.num("maxTokens", 400),
-            history = o.num("history", 10),
-            timeoutSec = o.num("timeoutSec", 60),
-            extraPrompt = o.str("extraPrompt")
-        )
+        /** 旧版本默认值：400 连一段完整 HTML 都装不下，识别出来就说明用户从没改过 */
+        private const val LEGACY_DEFAULT_TOKENS = 400
+
+        fun from(o: JSONObject): AiConfig {
+            // 【迁移】老配置里存着 400（旧默认值），直接读会让「写网页」继续只剩三行。
+            // 只在值等于旧默认值时抬到新默认，用户手动设过的其它数字原样尊重。
+            val saved = o.num("maxTokens", 8192)
+            val tokens = if (saved <= LEGACY_DEFAULT_TOKENS) 8192 else saved
+            val savedTimeout = o.num("timeoutSec", 120)
+            return AiConfig(
+                baseUrl = o.str("baseUrl", "https://api.openai.com/v1"),
+                apiKey = o.str("apiKey"),
+                model = o.str("model", "gpt-4o-mini"),
+                temperature = o.dbl("temperature", 0.85),
+                maxTokens = tokens,
+                history = o.num("history", 10),
+                // 长 HTML 生成经常超过 60 秒，旧默认值同样要抬起来
+                timeoutSec = if (savedTimeout <= 60) 120 else savedTimeout,
+                extraPrompt = o.str("extraPrompt")
+            )
+        }
     }
 }
 
@@ -154,7 +172,8 @@ data class ModelSlot(
     val apiKey: String = "",
     val model: String = "",
     val temperature: Double = 0.85,
-    val maxTokens: Int = 400
+    /** 单组模型自己的 token 上限。留空组不生效，生效的是被填的那组 */
+    val maxTokens: Int = 8192
 ) {
     val filled: Boolean get() = model.isNotBlank() && baseUrl.isNotBlank()
 
@@ -166,13 +185,17 @@ data class ModelSlot(
         .put("maxTokens", maxTokens)
 
     companion object {
-        fun from(o: JSONObject) = ModelSlot(
-            baseUrl = o.str("baseUrl"),
-            apiKey = o.str("apiKey"),
-            model = o.str("model"),
-            temperature = o.dbl("temperature", 0.85),
-            maxTokens = o.num("maxTokens", 400)
-        )
+        fun from(o: JSONObject): ModelSlot {
+            // 同样迁移旧默认值 400，否则识图/画图那几栏也会把长内容截成三行
+            val saved = o.num("maxTokens", 8192)
+            return ModelSlot(
+                baseUrl = o.str("baseUrl"),
+                apiKey = o.str("apiKey"),
+                model = o.str("model"),
+                temperature = o.dbl("temperature", 0.85),
+                maxTokens = if (saved <= 400) 8192 else saved
+            )
+        }
     }
 }
 
@@ -239,6 +262,18 @@ data class SendConfig(
     val split: Boolean = true,
     val maxSegments: Int = 3,
     val maxChars: Int = 60,
+    /**
+     * 长内容阈值（字）。超过它就不再按「闲聊」切句，
+     * 而是走长文模式：保留代码块、整段切块发送，一个字都不丢。
+     *
+     * 起因是「让它写个介绍自己的 HTML，只回三行」：
+     * 提示词 + 段数 + 每段字数 + 分句器删代码块，四道锁一起把长内容绞杀了。
+     */
+    val longFormAt: Int = 600,
+    /** 长文模式下每块最多多少字（QQ 单条消息有长度上限，只能切块发） */
+    val longFormChunk: Int = 1200,
+    /** 代码块（```html 等）落成本地文件后发过去，而不是当成聊天文字 */
+    val sendCodeAsFile: Boolean = true,
     val minGapMs: Int = 700,
     val maxGapMs: Int = 1600,
     val typingSim: Boolean = true,
@@ -256,6 +291,9 @@ data class SendConfig(
         .put("split", split)
         .put("maxSegments", maxSegments)
         .put("maxChars", maxChars)
+        .put("longFormAt", longFormAt)
+        .put("longFormChunk", longFormChunk)
+        .put("sendCodeAsFile", sendCodeAsFile)
         .put("minGapMs", minGapMs)
         .put("maxGapMs", maxGapMs)
         .put("typingSim", typingSim)
@@ -271,6 +309,9 @@ data class SendConfig(
             split = o.flag("split", true),
             maxSegments = o.num("maxSegments", 3),
             maxChars = o.num("maxChars", 60),
+            longFormAt = o.num("longFormAt", 600),
+            longFormChunk = o.num("longFormChunk", 1200),
+            sendCodeAsFile = o.flag("sendCodeAsFile", true),
             minGapMs = o.num("minGapMs", 700),
             maxGapMs = o.num("maxGapMs", 1600),
             typingSim = o.flag("typingSim", true),

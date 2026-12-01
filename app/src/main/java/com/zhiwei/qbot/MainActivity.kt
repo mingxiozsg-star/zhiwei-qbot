@@ -29,6 +29,7 @@ import com.zhiwei.qbot.ui.HomeScreen
 import com.zhiwei.qbot.ui.LogsScreen
 import com.zhiwei.qbot.ui.MenusScreen
 import com.zhiwei.qbot.ui.MemoryScreen
+import com.zhiwei.qbot.ui.OnboardingFlow
 import com.zhiwei.qbot.ui.PermsScreen
 import com.zhiwei.qbot.ui.PersonaScreen
 import com.zhiwei.qbot.ui.QbotTheme
@@ -36,7 +37,6 @@ import com.zhiwei.qbot.ui.RoutingScreen
 import com.zhiwei.qbot.ui.SendScreen
 import com.zhiwei.qbot.ui.SettingsScreen
 import com.zhiwei.qbot.ui.ShortcutsScreen
-import com.zhiwei.qbot.ui.SimpleDialog
 import com.zhiwei.qbot.ui.StickersScreen
 import com.zhiwei.qbot.ui.TalkScreen
 import com.zhiwei.qbot.ui.VoiceScreen
@@ -70,22 +70,38 @@ private val SUB_PAGES = setOf(
 
 @Composable
 private fun AppRoot() {
-    var route by rememberSaveable { mutableStateOf("home") }
-    var backTo by rememberSaveable { mutableStateOf("home") }
-    var askGuide by remember { mutableStateOf(!Prefs.current.onboarded) }
+    // 是否已完成引导。用本地状态而不是每次读 Prefs，是为了「同一次会话里刚走完就立刻放行」
+    var onboarded by remember { mutableStateOf(Prefs.current.onboarded) }
+    var route by rememberSaveable { mutableStateOf(if (Prefs.current.onboarded) "home" else "onb") }
+    var backTo by rememberSaveable { mutableStateOf("onb") }
 
     val open: (String) -> Unit = { target ->
         if (target in SUB_PAGES && route !in SUB_PAGES) backTo = route
         route = target
     }
 
-    BackHandler(enabled = route != "home") {
+    // 引导进行中：返回键被吞掉，不允许退出应用，也不允许回到主页绕过引导。
+    // 这是「不可随意取消」的关键一环——旧版的 SimpleDialog 按一下返回就永久跳过了。
+    val inOnboarding = !onboarded && route == "onb"
+    BackHandler(enabled = inOnboarding) {
+        // 只让引导自己往前走，系统返回在这里终止
+    }
+    // 从引导临时跳去配置页时，返回键回到引导而不是主页
+    BackHandler(enabled = !inOnboarding && route != "home") {
         route = if (route in SUB_PAGES) backTo else "home"
     }
 
     Column(modifier = Modifier.fillMaxSize().background(BgBottom)) {
         Box(modifier = Modifier.weight(1f)) {
             when (route) {
+                // 全屏引导：不套 Page、不带返回箭头，独占整块内容区
+                "onb" -> OnboardingFlow(
+                    onOpen = open,
+                    onFinish = {
+                        onboarded = true
+                        route = "home"
+                    }
+                )
                 "home" -> HomeScreen(onOpen = open, onTalk = { route = "talk" })
                 "talk" -> TalkScreen()
                 "settings" -> SettingsScreen(onOpen = open, onBack = { route = "home" })
@@ -111,23 +127,5 @@ private fun AppRoot() {
         if (route == "home" || route == "talk" || route == "settings") {
             BottomBar(current = route) { route = it }
         }
-    }
-
-    if (askGuide) {
-        SimpleDialog(
-            title = "先看一遍新手引导？",
-            text = "从建机器人到让它开口，一共五步。看完就能直接配，不看你也不会卡住，但会慢一点。",
-            confirm = "看引导",
-            dismiss = "跳过",
-            onConfirm = {
-                askGuide = false
-                Prefs.setOnboarded(true)
-                open("guide")
-            },
-            onDismiss = {
-                askGuide = false
-                Prefs.setOnboarded(true)
-            }
-        )
     }
 }

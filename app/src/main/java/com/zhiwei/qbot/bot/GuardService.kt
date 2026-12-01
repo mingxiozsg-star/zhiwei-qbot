@@ -69,6 +69,13 @@ class GuardService : Service() {
         }
 
         fun start(context: Context) {
+            // 第一道闸：用户点了「停止」之后，守护不许被任何路径拉回来。
+            // 少这一句，主进程的补位、闹钟唤醒都会把守护重新拉起，
+            // 守护再每 20 秒把主服务拉回来——正是日志里「停止 22 秒后又上线」的完整闭环。
+            if (!KeepAliveCore.userEnabled(context)) {
+                Logs.i("用户已停止，忽略守护启动")
+                return
+            }
             writeFlag(context, true)
             val intent = Intent(context, GuardService::class.java).setAction(ACTION_START)
             runCatching {
@@ -110,6 +117,13 @@ class GuardService : Service() {
                 // 每 20 秒写一次自身心跳。主进程靠它判断守护死没死，
                 // 否则 :guard 被系统单独回收后无人知晓，双进程保活静默退化成单进程。
                 KeepAliveCore.guardBeat(this@GuardService)
+                // 用户点了停止：守护必须自己退场，不能等主进程来关。
+                // 这一句同时覆盖「停止超时没送达」「守护在停止之后才被闹钟唤醒」两种时序。
+                if (!KeepAliveCore.userEnabled(this@GuardService)) {
+                    Logs.i("守护：用户已停止，退出巡检")
+                    running = false
+                    break
+                }
                 delay(CHECK_INTERVAL_MS)
                 if (!running) break
                 // 顺手续一次闹钟：进程被冻过之后原闹钟可能已经不在了
@@ -236,8 +250,10 @@ class GuardService : Service() {
         running = false
         releaseWakeLock()
         scope.cancel()
-        // 只有「还不是用户主动关闭」的时候才自愈；否则会变成死循环重启
-        if (wanted(applicationContext)) {
+        // 只有「用户还要它跑」且「守护开关仍开着」时才自愈；否则会变成死循环重启。
+        // userEnabled 这一层是必须的：writeFlag 只表达「守护自身」，不表达「用户意图」，
+        // 用户在主页点停止后 flag 可能仍是 1，只判 wanted 的话会立刻复活。
+        if (KeepAliveCore.userEnabled(applicationContext) && wanted(applicationContext)) {
             // 走急闹钟而不是直接 start()：onDestroy 多半发生在后台，
             // Android 12+ 下直接 startForegroundService 会抛异常，自愈会静默失效。
             runCatching { KeepAliveCore.fireNow(applicationContext, 1_500L) }

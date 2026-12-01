@@ -46,6 +46,41 @@ object KeepAliveCore {
     /** 心跳文件：跨进程唯一可靠的存在性证明 */
     private const val BEAT_FILE = "bot.alive"
 
+    /**
+     * 用户是否**希望**机器人运行。
+     *
+     * 这是这次「手动停止 22 秒后自己又起来了」的修复核心：
+     * 之前只有 `Prefs.autoStart` 一个开关，那个开关的语义是「允许开机自启」，
+     * 用户在主页点「停止」并不会改它，于是闹钟广播、守护进程、网络恢复回调
+     * 三个入口各自按自己的判断把服务又拉了起来。
+     *
+     * 现在「用户点了停止」和「用户允许自启」分成两件事：
+     * - autoStart：系统层面允不允许自启（换机/重启后仍生效）；
+     * - bot.enabled：现在这一刻用户要不要它跑。
+     * 任何拉起路径都必须同时满足两者，缺一个就不许启动。
+     *
+     * 用文件而不是 Prefs：:guard 是独立进程，静态变量跨不过去。
+     */
+    private const val ENABLED_FILE = "bot.enabled"
+
+    private fun enabledFile(context: Context) = File(context.applicationContext.filesDir, ENABLED_FILE)
+
+    /** 记录用户意图。true=希望运行，false=用户明确停止 */
+    fun setEnabled(context: Context, on: Boolean) {
+        runCatching { enabledFile(context).writeText(if (on) "1" else "0") }
+    }
+
+    /**
+     * 用户现在要不要机器人跑。
+     * 文件不存在（老版本升级上来）按「要」处理，保持向后兼容，
+     * 否则升级后所有人的机器人会突然不自启。
+     */
+    fun userEnabled(context: Context): Boolean {
+        val f = enabledFile(context)
+        if (!f.exists()) return true
+        return runCatching { f.readText().trim() != "0" }.getOrDefault(true)
+    }
+
     /** 守护进程心跳。主进程靠它判断 `:guard` 死没死，否则守护被杀后没人知道，双进程架构退化成单进程 */
     private const val GUARD_FILE = "guard.alive"
 
@@ -217,6 +252,20 @@ object KeepAliveCore {
         runCatching { fireStampFile(app).delete() }
         runCatching { am.cancel(pending(app, ALARM_REQUEST)) }
         runCatching { am.cancel(pending(app, ALARM_NOW_REQUEST)) }
+    }
+
+    /**
+     * 彻底停机：用户明确说「别跑了」时唯一应该调用的入口。
+     *
+     * 顺序很重要：**先把意图写进文件，再拆资源**。
+     * 反过来的话，拆到一半被别的进程的巡检读到「还该跑」，就会立刻一起复活。
+     */
+    fun shutdown(context: Context) {
+        setEnabled(context, false)
+        cancel(context)
+        clearBeat(context)
+        clearGuardBeat(context)
+        unlock()
     }
 
     private fun pending(context: Context, request: Int = ALARM_REQUEST): PendingIntent {

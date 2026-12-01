@@ -61,6 +61,9 @@ class BotService : Service() {
             private set
 
         fun start(context: Context) {
+            // 用户点了「启动」：先把意图写正，再拉服务。
+            // 顺序反了的话，服务 onStartCommand 里可能先读到「已停止」而自杀。
+            KeepAliveCore.setEnabled(context, true)
             // 主服务与守护一起起来：守护在独立进程，负责主进程被回收后把它拉回来
             GuardService.start(context)
             startWithoutGuard(context)
@@ -71,6 +74,12 @@ class BotService : Service() {
          * 守护进程内部调它，避免「守护拉起主服务 → 主服务又去拉起守护」的循环调用。
          */
         fun startWithoutGuard(context: Context) {
+            // 只拉主服务的路径（守护内部、闹钟补位）也必须认「用户已停止」，
+            // 否则守护先复活、再顺手把主服务拉起来，停止等于没生效。
+            if (!KeepAliveCore.userEnabled(context)) {
+                Logs.i("用户已停止，忽略主服务启动")
+                return
+            }
             val intent = Intent(context, BotService::class.java).setAction(ACTION_START)
             runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -81,18 +90,41 @@ class BotService : Service() {
             }.onFailure { Logs.e("启动服务失败：${it.message}") }
         }
 
+        /**
+         * 用户点「停止」。
+         *
+         * 【修复】旧版这里是：
+         *   GuardService.stop() → startService(ACTION_STOP)，失败才 stopService()
+         * 两个洞：
+         * 1. 没写「用户想要停」的意图文件，闹钟/守护/网络恢复会各自把它拉回来；
+         * 2. 后台 startService 抛异常走兜底 stopService()，直接跳过 stopEverything()，
+         *    于是闹钟没取消、心跳没清、锁没释放，下一次闹钟照常唤醒。
+         *
+         * 现在：先落意图 → 拆闹钟与心跳 → 关守护 → 再要求主服务自停。
+         * 无论 startService 成不成功，都不会留下能复活的东西。
+         */
         fun stop(context: Context) {
+            KeepAliveCore.shutdown(context)
             // 先关守护，否则它 20 秒后会把刚停掉的机器人又拉起来
             GuardService.stop(context)
-            runCatching {
+            val sent = runCatching {
                 context.startService(Intent(context, BotService::class.java).setAction(ACTION_STOP))
-            }.onFailure {
-                // 服务没在跑时直接停
-                context.stopService(Intent(context, BotService::class.java))
+            }.isSuccess
+            if (!sent) {
+                // 后台起服务失败也不影响「停」：前面已经断了所有复活路径，
+                // 这里直接干掉进程内的服务即可
+                runCatching { context.stopService(Intent(context, BotService::class.java)) }
+                runCatching { context.stopService(Intent(context, GuardService::class.java)) }
+                Logs.i("停止指令没送达，直接停服务")
             }
         }
 
         fun reconnect(context: Context) {
+            // 已停止状态下不允许「重连」顺带把服务带起来
+            if (!KeepAliveCore.userEnabled(context)) {
+                Logs.i("用户已停止，忽略重连请求")
+                return
+            }
             runCatching {
                 context.startService(Intent(context, BotService::class.java).setAction(ACTION_RECONNECT))
             }.onFailure { Logs.e("重连指令没发出去：${it.message}") }
@@ -146,6 +178,12 @@ class BotService : Service() {
      */
     override fun onTaskRemoved(rootIntent: Intent?) {
         Logs.w("任务被划掉，尝试复活")
+        // 用户已经点过停止：划卡片更不该复活，直接放弃
+        if (!KeepAliveCore.userEnabled(this)) {
+            Logs.i("用户已停止，划掉任务不复活")
+            super.onTaskRemoved(rootIntent)
+            return
+        }
         if (Prefs.current.autoStart) {
             KeepAliveCore.beat(this)
             KeepAliveCore.schedule(this)
@@ -172,6 +210,16 @@ class BotService : Service() {
             }
             else -> {
                 stopping = false
+                /*
+                 * START_STICKY 的系统重启会再走一次这里。用户此前点了「停止」的话，
+                 * 系统重启 + 本分支 ensureRunning 就是「停止后自己又上线」的另一条来源。
+                 * 所以开门先看持久意图：已停止就地自尽，并返回 NOT_STICKY 告诉系统别再拉。
+                 */
+                if (!KeepAliveCore.userEnabled(this)) {
+                    Logs.i("用户已停止，主服务不再启动")
+                    stopEverything()
+                    return START_NOT_STICKY
+                }
                 ensureRunning()
                 // 闹钟唤醒时 service 已经在跑，ensureRunning 会直接返回，
                 // 但长连接可能已经半死（socket 还在、ACK 早停了）。

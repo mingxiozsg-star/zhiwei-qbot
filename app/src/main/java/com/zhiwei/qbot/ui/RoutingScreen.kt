@@ -191,7 +191,7 @@ private fun slotSection(
                 })
             }
             Column(modifier = Modifier.weight(1f)) {
-                NumField("最大 tokens", slot.maxTokens, { v -> onChange(slot.copy(maxTokens = v.coerceIn(64, 8000))) })
+                NumField("最大 tokens", slot.maxTokens, { v -> onChange(slot.copy(maxTokens = v.coerceIn(256, 32768))) })
             }
         }
         Row(modifier = Modifier.padding(top = 4.dp)) {

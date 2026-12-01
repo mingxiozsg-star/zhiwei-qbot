@@ -105,6 +105,28 @@ object QqApi {
         url
     }
 
+    /**
+     * 拉一条历史消息。
+     *
+     * 用途：用户「引用一张图」再 @ 机器人时，图片不在当前事件里，
+     * 只在 `message_reference.message_id` 里给了原消息 id。要识图就必须回查。
+     *
+     * 接口：群 /v2/groups/{group_openid}/messages/{message_id}
+     *      单聊 /v2/users/{user_openid}/messages/{message_id}
+     * 拉不到（权限没开、消息过期）返回 null，由调用方降级处理，不抛。
+     */
+    fun getMessage(isGroup: Boolean, openId: String, messageId: String): JSONObject? = runCatching {
+        authed { tk ->
+            val path = if (isGroup) {
+                "/v2/groups/$openId/messages/$messageId"
+            } else {
+                "/v2/users/$openId/messages/$messageId"
+            }
+            val text = Http.get("${base()}$path", authHeaders(tk), timeoutSec = 20, retries = 1)
+            JSONObject(text)
+        }
+    }.onFailure { Logs.w("拉取消息 $messageId 失败：${it.message?.take(120)}") }.getOrNull()
+
     private fun sendTo(path: String, msgId: String?, seq: Int, body: JSONObject): String = authed { tk ->
         val payload = JSONObject(body.toString())
         if (msgId != null) {

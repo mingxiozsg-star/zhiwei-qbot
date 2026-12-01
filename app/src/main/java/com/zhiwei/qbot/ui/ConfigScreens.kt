@@ -248,7 +248,8 @@ fun AiScreen(onBack: () -> Unit) {
                 }
                 Column(modifier = Modifier.weight(1f)) {
                     NumField("最大 tokens", ai.maxTokens, { v ->
-                        Prefs.update { it.copy(ai = it.ai.copy(maxTokens = v.coerceIn(64, 4000))) }
+                        // 上限从 4000 放到 32768：8192 是默认值，长网页/长代码还要更宽
+                        Prefs.update { it.copy(ai = it.ai.copy(maxTokens = v.coerceIn(256, 32768))) }
                     })
                 }
             }
