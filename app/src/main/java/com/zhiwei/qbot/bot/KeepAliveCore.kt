@@ -58,11 +58,19 @@ object KeepAliveCore {
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
 
-    /** 上次急唤醒时间，配合 FIRE_MIN_GAP_MS 做去抖 */
-    private var lastFireAt: Long = 0L
+    /** 上次急唤醒时间戳，配合 FIRE_MIN_GAP_MS 做去抖。必须落盘：主进程与 :guard 各有一份内存，不共享 */
+    private const val FIRE_STAMP_FILE = "fire.stamp"
 
-    /** 已经排到的时间点。同一栅格内重复调用直接跳过，避免反复 set 消耗 Doze 配额 */
-    private var scheduledAt: Long = 0L
+    private fun fireStampFile(context: Context): File =
+        File(context.applicationContext.filesDir, FIRE_STAMP_FILE)
+
+    /** 读上次急唤醒时间。读不到就当作「很久以前」，宁可多拉一次也不漏拉 */
+    private fun lastFireAt(context: Context): Long =
+        runCatching { fireStampFile(context).readText().trim().toLong() }.getOrDefault(0L)
+
+    private fun markFire(context: Context, at: Long) {
+        runCatching { fireStampFile(context).writeText(at.toString()) }
+    }
 
     /**
      * 主服务写心跳。别的进程（守护、闹钟接收器）读它判断主服务死没死。
@@ -170,8 +178,9 @@ object KeepAliveCore {
         val am = app.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
         val now = System.currentTimeMillis()
         val at = (now / ALARM_INTERVAL_MS + 1) * ALARM_INTERVAL_MS
-        if (at == scheduledAt) return
-        scheduledAt = at
+        // 不再做「排过就跳过」的内存去重：守护进程和主进程各有一份内存，
+        // 跨进程根本去不了重，反而会因为一边记录了、另一边读到旧值而漏排。
+        // setAndAllowWhileIdle 对同一个 PendingIntent 本就是覆盖语义，重复设置无副作用。
         runCatching {
             am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pending(app))
         }.onFailure { Logs.e("保活闹钟排程失败：${it.message}") }
@@ -193,19 +202,19 @@ object KeepAliveCore {
         val app = context.applicationContext
         val am = app.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
         val now = System.currentTimeMillis()
-        if (now - lastFireAt < FIRE_MIN_GAP_MS) return
-        lastFireAt = now
+        if (now - lastFireAt(context) < FIRE_MIN_GAP_MS) return
         val safeDelay = delayMs.coerceIn(0L, 60_000L)
-        runCatching {
+        // 只在排程成功后才记账：失败若也记账，等于把接下来 60 秒的所有拉起请求全丢掉。
+        val ok = runCatching {
             am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, now + safeDelay, pending(app, ALARM_NOW_REQUEST))
-        }.onFailure { Logs.e("急唤醒排程失败：${it.message}") }
+        }.onFailure { Logs.e("急唤醒排程失败：${it.message}") }.isSuccess
+        if (ok) markFire(context, now)
     }
 
     fun cancel(context: Context) {
         val app = context.applicationContext
         val am = app.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
-        scheduledAt = 0L
-        lastFireAt = 0L
+        runCatching { fireStampFile(app).delete() }
         runCatching { am.cancel(pending(app, ALARM_REQUEST)) }
         runCatching { am.cancel(pending(app, ALARM_NOW_REQUEST)) }
     }
