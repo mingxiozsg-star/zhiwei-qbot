@@ -41,6 +41,8 @@ class GuardService : Service() {
         private const val CHANNEL = "qbot_guard"
         private const val NOTIFY_ID = 1002
         private const val CHECK_INTERVAL_MS = 20_000L
+        /** 两次拉起之间的最小间隔，防 Doze 冻结造成的假死被反复拉起 */
+        private const val SPAWN_GAP_MS = 60_000L
         private const val MAIN_PACKAGE = "com.zhiwei.qbot"
 
         /**
@@ -82,11 +84,25 @@ class GuardService : Service() {
             writeFlag(context, false)
             runCatching { context.stopService(Intent(context, GuardService::class.java)) }
         }
+
+        /**
+         * 从后台救回守护进程。
+         *
+         * 不能在后台直接 `startForegroundService`：Android 12+ 会抛
+         * `ForegroundServiceStartNotAllowedException`，静默失败。
+         * 这里复用急闹钟通道，让广播接收器在系统豁免窗口里把 :guard 真正拉起。
+         */
+        fun revive(context: Context) {
+            KeepAliveCore.fireNow(context, 1_000L)
+        }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     @Volatile private var running = true
+
+    /** 上一次拉起主服务的时间戳，配合 SPAWN_GAP_MS 做退避 */
+    private var lastSpawnAt: Long = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -95,12 +111,16 @@ class GuardService : Service() {
         createChannel()
         goForeground()
         acquireWakeLock()
+        KeepAliveCore.guardBeat(this)
         // 守护进程自己也排闹钟：主进程死了、闹钟接收器又在主进程时，
         // 这条独立进程里的闹钟就是最后一道保险
         KeepAliveCore.schedule(this)
         scope.launch {
             var restarts = 0
             while (running) {
+                // 每 20 秒写一次自身心跳。主进程靠它判断守护死没死，
+                // 否则 :guard 被系统单独回收后无人知晓，双进程保活静默退化成单进程。
+                KeepAliveCore.guardBeat(this@GuardService)
                 delay(CHECK_INTERVAL_MS)
                 if (!running) break
                 // 顺手续一次闹钟：进程被冻过之后原闹钟可能已经不在了
@@ -109,10 +129,21 @@ class GuardService : Service() {
                     // 没填凭证时拉起来也只是空转弹通知，等用户配好再管
                     val cfg = Prefs.current
                     if (cfg.appId.isBlank() || cfg.appSecret.isBlank()) continue
+                    // 退避保护：主进程被 Doze 冻住时心跳会过期，但那不代表它死了。
+                    // 无脑每 20 秒拉一次只会刷日志、耗电，还可能把系统激怒成更激进的限制。
+                    val now = System.currentTimeMillis()
+                    if (now - lastSpawnAt < SPAWN_GAP_MS) continue
+                    lastSpawnAt = now
                     restarts++
-                    Logs.w("守护：主服务不在，第 $restarts 次尝试拉起")
-                    runCatching { BotService.startWithoutGuard(applicationContext) }
-                        .onFailure { Logs.e("守护：拉起失败 ${it.message}") }
+                    // 关键：不能直接 startForegroundService。
+                    // Android 12+ 从后台调它会抛 ForegroundServiceStartNotAllowedException，
+                    // 而这里是 :guard 子进程、处于后台，所以「拉起」动作会静默失败，
+                    // 主进程被杀掉后就再也回不来——这正是「挂后台一会儿就掉线」的真因。
+                    // 改成排一个 2 秒后的急闹钟，让广播接收器在系统给的豁免窗口里真正拉起。
+                    Logs.w("守护：主服务不在，第 $restarts 次通过闹钟拉起")
+                    KeepAliveCore.fireNow(applicationContext)
+                } else {
+                    restarts = 0
                 }
             }
         }
@@ -122,6 +153,8 @@ class GuardService : Service() {
         when (intent?.action) {
             ACTION_STOP -> {
                 running = false
+                // 必须落盘关掉开关，否则 onDestroy 里的自愈逻辑会立刻把刚关掉的守护又拉回来
+                writeFlag(this, false)
                 releaseWakeLock()
                 scope.cancel()
                 runCatching {
@@ -216,7 +249,9 @@ class GuardService : Service() {
         scope.cancel()
         // 只有「还不是用户主动关闭」的时候才自愈；否则会变成死循环重启
         if (wanted(applicationContext)) {
-            runCatching { start(applicationContext) }
+            // 走急闹钟而不是直接 start()：onDestroy 多半发生在后台，
+            // Android 12+ 下直接 startForegroundService 会抛异常，自愈会静默失效。
+            runCatching { KeepAliveCore.fireNow(applicationContext, 1_500L) }
         }
         super.onDestroy()
     }

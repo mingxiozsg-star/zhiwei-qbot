@@ -28,11 +28,26 @@ object KeepAliveCore {
 
     private const val ALARM_REQUEST = 2001
 
+    /**
+     * 急唤醒必须用**独立**的 requestCode。
+     *
+     * AlarmManager 判断「是不是同一个闹钟」看 requestCode + filterEquals。
+     * 之前 fireNow 和 schedule 共用 2001，于是「排急唤醒」会把 15 分钟的周期闹钟顶掉；
+     * 一旦那次急唤醒因为凭证为空等原因提前 return，周期性保活就彻底没了，没人再叫醒进程。
+     */
+    private const val ALARM_NOW_REQUEST = 2002
+
+    /** 急唤醒最小间隔：防止「拉起 → 秒挂 → 再拉起」变成 20 秒一轮的自伤循环 */
+    private const val FIRE_MIN_GAP_MS = 60_000L
+
     /** 15 分钟：`setAndAllowWhileIdle` 在 Doze 下就是这个量级的下限，再短系统也不批 */
     private const val ALARM_INTERVAL_MS = 15 * 60 * 1000L
 
     /** 心跳文件：跨进程唯一可靠的存在性证明 */
     private const val BEAT_FILE = "bot.alive"
+
+    /** 守护进程心跳。主进程靠它判断 `:guard` 死没死，否则守护被杀后没人知道，双进程架构退化成单进程 */
+    private const val GUARD_FILE = "guard.alive"
 
     /** 心跳超过这个时长就算死了。留足 4 个心跳周期，避免误判后重复拉起 */
     private const val BEAT_STALE_MS = 2 * 60 * 1000L
@@ -42,6 +57,12 @@ object KeepAliveCore {
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+
+    /** 上次急唤醒时间，配合 FIRE_MIN_GAP_MS 做去抖 */
+    private var lastFireAt: Long = 0L
+
+    /** 已经排到的时间点。同一栅格内重复调用直接跳过，避免反复 set 消耗 Doze 配额 */
+    private var scheduledAt: Long = 0L
 
     /**
      * 主服务写心跳。别的进程（守护、闹钟接收器）读它判断主服务死没死。
@@ -64,6 +85,29 @@ object KeepAliveCore {
 
     fun clearBeat(context: Context) {
         runCatching { beatFile(context).delete() }
+    }
+
+    /** 守护进程写心跳 */
+    fun guardBeat(context: Context) {
+        runCatching {
+            File(context.applicationContext.filesDir, GUARD_FILE).writeText(System.currentTimeMillis().toString())
+        }
+    }
+
+    /**
+     * 守护进程是否还活着。
+     * 阈值给到 3 个巡检周期（60 秒）：守护每 20 秒一跳，
+     * 偶尔一次被 Doze 冻住不至于误判成死亡而重复拉起。
+     */
+    fun isGuardAlive(context: Context, staleMs: Long = 60_000L): Boolean {
+        val f = File(context.applicationContext.filesDir, GUARD_FILE)
+        if (!f.exists()) return false
+        val at = runCatching { f.readText().trim().toLong() }.getOrNull() ?: return false
+        return System.currentTimeMillis() - at < staleMs
+    }
+
+    fun clearGuardBeat(context: Context) {
+        runCatching { File(context.applicationContext.filesDir, GUARD_FILE).delete() }
     }
 
     fun lock(context: Context) {
@@ -103,33 +147,74 @@ object KeepAliveCore {
         wifiLock = null
     }
 
-    fun isLocked(): Boolean = wakeLock?.isHeld == true
+    /**
+     * 两把锁都要在。
+     *
+     * 之前只看 CPU 锁：WiFi 锁被系统单独回收时这里仍返回 true，
+     * 巡检永远不会补锁，于是「CPU 醒着、网络早被掐」，表现正是挂着挂着就掉线。
+     */
+    fun isLocked(): Boolean = wakeLock?.isHeld == true && wifiLock?.isHeld == true
 
     /**
      * 排下一次唤醒。
      * 用 `setAndAllowWhileIdle` 而不是 `setExactAndAllowWhileIdle`：
      * 前者能穿透 Doze，且不需要 `SCHEDULE_EXACT_ALARM` 权限，不会因为用户没授权而直接抛 SecurityException。
+     *
+     * 触发时间**必须对齐到绝对时间栅格**，不能写成 `now + 15min`。
+     * 原因：守护进程每 20 秒调一次本方法续闹钟，若每次都按“当前时间 +15 分钟”重排，
+     * 触发点会被无限往后推——闹钟永远到不了那一刻，保活闹钟等于从来没有存在过。
+     * 对齐栅格后，同一周期内反复调用算出的是同一个绝对时刻，只会覆盖为相同值，不影响真正触发。
      */
     fun schedule(context: Context) {
         val app = context.applicationContext
         val am = app.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
-        val at = System.currentTimeMillis() + ALARM_INTERVAL_MS
+        val now = System.currentTimeMillis()
+        val at = (now / ALARM_INTERVAL_MS + 1) * ALARM_INTERVAL_MS
+        if (at == scheduledAt) return
+        scheduledAt = at
         runCatching {
             am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pending(app))
         }.onFailure { Logs.e("保活闹钟排程失败：${it.message}") }
     }
 
+    /**
+     * 立刻叫醒自己（约 2 秒后）。
+     *
+     * 这是 Android 12+ 唯一的合规拉起通道。
+     * 从 Android 12 起，处于后台的应用直接调 `startForegroundService` 会抛
+     * `ForegroundServiceStartNotAllowedException`——守护进程里那句「主服务不在，拉起」
+     * 在新系统上是**静默失败**的，于是主进程被杀掉后就再也回不来，表现正是「挂后台一会儿就掉线」。
+     *
+     * 而应用在收到 AlarmManager 广播后会有约 10 秒的临时前台豁免窗口，
+     * 在这个窗口里 startForegroundService 是被允许的。
+     * 所以拉起路径必须绕一圈：守护 → 排急闹钟 → 广播 → 真正拉起。
+     */
+    fun fireNow(context: Context, delayMs: Long = 2_000L) {
+        val app = context.applicationContext
+        val am = app.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+        val now = System.currentTimeMillis()
+        if (now - lastFireAt < FIRE_MIN_GAP_MS) return
+        lastFireAt = now
+        val safeDelay = delayMs.coerceIn(0L, 60_000L)
+        runCatching {
+            am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, now + safeDelay, pending(app, ALARM_NOW_REQUEST))
+        }.onFailure { Logs.e("急唤醒排程失败：${it.message}") }
+    }
+
     fun cancel(context: Context) {
         val app = context.applicationContext
         val am = app.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
-        runCatching { am.cancel(pending(app)) }
+        scheduledAt = 0L
+        lastFireAt = 0L
+        runCatching { am.cancel(pending(app, ALARM_REQUEST)) }
+        runCatching { am.cancel(pending(app, ALARM_NOW_REQUEST)) }
     }
 
-    private fun pending(context: Context): PendingIntent {
+    private fun pending(context: Context, request: Int = ALARM_REQUEST): PendingIntent {
         val intent = Intent(context, KeepAliveReceiver::class.java).setAction(ACTION_KEEPALIVE)
         return PendingIntent.getBroadcast(
             context,
-            ALARM_REQUEST,
+            request,
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )

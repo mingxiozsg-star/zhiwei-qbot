@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  内置更新的安装通道。
+  更新包放在外置私有目录 files/update/，必须由 FileProvider 以 content:// 暴露，
+  Android 7+ 直接传 file:// 会被系统判为不安全并抛 FileUriExposedException。
+-->
+<paths>
+    <external-files-path name="update" path="update/" />
+    <files-path name="internal" path="." />
+    <cache-path name="cache" path="." />
+</paths>

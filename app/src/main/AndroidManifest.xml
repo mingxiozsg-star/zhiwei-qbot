@@ -23,7 +23,8 @@
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
     <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
     <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
-
+    <!-- 内置更新：Android 8+ 逐应用授权，用户不给就拉不起安装器 -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <application
         android:name=".QbotApp"
         android:allowBackup="true"
@@ -92,6 +93,16 @@
                 <action android:name="com.zhiwei.qbot.KEEPALIVE" />
             </intent-filter>
         </receiver>
+        <!-- 更新包安装通道：把私有目录里的 apk 以 content:// 交给系统安装器 -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
     </application>
 
 </manifest>

@@ -46,6 +46,13 @@ class BotService : Service() {
         private const val NOTIFY_ID = 1001
 
         /**
+         * 守护进程多久没心跳算死亡。
+         * 给到 120 秒而不是 60 秒：主进程的巡检节拍本身是 30 秒一次，
+         * Doze 下还会被拉长；阈值太紧会在守护只是被冻结时误判成死亡，反复触发急闹钟反而耗电。
+         */
+        private const val GUARD_DEAD_MS = 120_000L
+
+        /**
          * 服务是否活着。给同进程内的代码用；
          * 跨进程（守护 :guard、闹钟）要读 [KeepAliveCore.isAlive] 的文件心跳，静态变量跨不过去。
          */
@@ -57,6 +64,17 @@ class BotService : Service() {
             // 主服务与守护一起起来：守护在独立进程，负责主进程被回收后把它拉回来
             GuardService.start(context)
             startWithoutGuard(context)
+        }
+
+        /**
+         * 从后台救活服务。
+         *
+         * 直接 `startForegroundService` 在 Android 12+ 的后台会抛
+         * `ForegroundServiceStartNotAllowedException` 并静默失败。
+         * 所以后台场景统一走急闹钟，由广播在系统豁免窗口里真正拉起。
+         */
+        fun revive(context: Context) {
+            KeepAliveCore.fireNow(context, 1_000L)
         }
 
         /**
@@ -136,10 +154,9 @@ class BotService : Service() {
         if (Prefs.current.autoStart) {
             KeepAliveCore.beat(this)
             KeepAliveCore.schedule(this)
-            runCatching {
-                val intent = Intent(this, BotService::class.java).setAction(ACTION_START)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(intent) else startService(intent)
-            }.onFailure { Logs.e("划掉后复活失败：${it.message}") }
+            // 不能在这里直接 startForegroundService：划掉任务的瞬间本服务正在被移除，
+            // Android 12+ 会判为后台启动而抛异常。走急闹钟，由广播在豁免窗口里拉起。
+            KeepAliveCore.fireNow(this, 1_500L)
         }
         super.onTaskRemoved(rootIntent)
     }
@@ -186,17 +203,42 @@ class BotService : Service() {
         Logs.i("服务已启动")
     }
 
-    /** 守护检查：网关死了就重建；重连卡太久也重建 */
+    /** 守护检查：网关死了就重建；重连卡太久也重建；「假在线」也要揪出来 */
     private fun keepAliveCheck() {
         if (stopping) return
         val cfg = Prefs.current
         if (cfg.appId.isBlank() || cfg.appSecret.isBlank()) return
+        // 反向探活：守护进程活在 :guard 独立进程里，它被杀掉时主进程毫无感知，
+        // 双进程保活就静默退化成单进程（再挂一次就没人拉起来了）。
+        // 这里由主进程反向补位，形成双向互救。
+        if (GuardService.wanted(this) && !KeepAliveCore.isGuardAlive(this, GUARD_DEAD_MS)) {
+            Logs.w("守护：守护进程已死，重新拉起")
+            // 用急闹钟通道而不是直接 startForegroundService：
+            // 这里通常处于后台，直接拉起会被 Android 12+ 拦掉，静默失败。
+            KeepAliveCore.fireNow(this, 1_000L)
+        }
+        // 之前注册网络监听失败一次就再也不试了，等于这根「网络恢复立刻踢醒」的救命绳断了。
+        // 每次巡检补一次，能补上就补上。
+        if (netCallback == null) startNetworkWatch()
+        // 系统在极端情况下会把持有的锁回收（例如被 Doze 深度压制后），发现没了就重新拿
+        if (cfg.wakeLock && !KeepAliveCore.isLocked()) {
+            Logs.w("守护：锁已丢失，重新获取")
+            KeepAliveCore.lock(this)
+        }
         val g = gateway
         val snap = Runtime.snap.value
         when {
             g == null || !g.isRunning() -> {
                 Logs.w("守护：网关没在跑，重新拉起")
                 ensureRunning()
+            }
+            // 假在线：socket 对象还在、状态还是 ONLINE，但服务端早就没数据了。
+            // 这种情况比「断了」更阴险——界面显示在线，用户以为一切正常，实际收不到任何消息。
+            // 阈值放宽到心跳两倍 + 60 秒，避免和 Gateway 自带的看门狗抢着重连。
+            snap.state == Runtime.State.ONLINE &&
+                g.silentMs() > maxOf(g.heartbeatMs() * 2 + 60_000L, 180_000L) -> {
+                Logs.w("守护：${g.silentMs() / 1000}s 无服务端数据，判定假在线，踢一次")
+                g.connectNow("假在线巡检")
             }
             snap.state == Runtime.State.RECONNECTING &&
                 System.currentTimeMillis() - snap.since > 5 * 60_000L -> {
@@ -376,6 +418,7 @@ class BotService : Service() {
         if (!Prefs.current.autoStart) {
             KeepAliveCore.cancel(this)
             KeepAliveCore.clearBeat(this)
+            KeepAliveCore.clearGuardBeat(this)
         }
         Brain.reconnectHook = null
         Runtime.stop()

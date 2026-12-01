@@ -314,4 +314,14 @@ class Gateway(private val onDispatch: (String, JSONObject) -> Unit) {
         Runtime.setState(Runtime.State.CONNECTING, reason)
         scope?.launch(Dispatchers.IO) { open() }
     }
+
+    /**
+     * 距上一次收到服务端数据过去了多久。
+     * 给上层巡检用：Gateway 自己的看门狗跑在协程里，进程被冻结时它也会一起停，
+     * 外层 30 秒的巡检节拍反而更早发现「假在线」。
+     */
+    fun silentMs(): Long = System.currentTimeMillis() - lastAck
+
+    /** 服务端下发的心跳间隔，用来判断多长的静默算异常 */
+    fun heartbeatMs(): Long = intervalMs
 }
