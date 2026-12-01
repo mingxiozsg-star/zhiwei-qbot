@@ -52,6 +52,31 @@ jobs:
           chmod +x gradlew
           ./gradlew assembleRelease --stacktrace --no-daemon
 
+      # 构建指纹落到一个小文件里：以后验证版本、签名、大小只需拉这几个 KB，
+      # 不用为了核对一个 SHA-256 去下 8 MB 的 APK。
+      - name: Write build manifest
+        if: success()
+        run: |
+          set -eu
+          APK=$(ls app/build/outputs/apk/release/*.apk | head -1)
+          KS_PASS="$KEYSTORE_PASSWORD"
+          # 证书指纹：用 keytool 直接读 APK，取的是真实进包的签名，比只查 keystore 更可信
+          APK_CERT=$(keytool -printcert -jarfile "$APK" | grep -E "^[[:space:]]*SHA256:" | head -1 | sed 's/.*SHA256: *//')
+          FINGERPRINT=$(keytool -list -v -keystore "$KEYSTORE_FILE" -storepass "$KS_PASS" -alias "$KEY_ALIAS" \
+            | grep -E "^[[:space:]]*SHA256:" | head -1 | sed 's/.*SHA256: *//')
+          {
+            echo "version=${{ github.ref_name }}"
+            echo "commit=${{ github.sha }}"
+            echo "run=${{ github.run_id }}"
+            echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "apk_name=$(basename "$APK")"
+            echo "apk_bytes=$(stat -c%s "$APK")"
+            echo "apk_sha256=$(sha256sum "$APK" | cut -d' ' -f1)"
+            echo "cert_sha256=$FINGERPRINT"
+            echo "apk_cert_sha256=$APK_CERT"
+          } > build-manifest.txt
+          cat build-manifest.txt
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
@@ -63,7 +88,9 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: app/build/outputs/apk/release/*.apk
+          files: |
+            app/build/outputs/apk/release/*.apk
+            build-manifest.txt
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
