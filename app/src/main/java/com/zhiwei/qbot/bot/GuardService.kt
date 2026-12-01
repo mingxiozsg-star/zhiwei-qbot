@@ -84,17 +84,6 @@ class GuardService : Service() {
             writeFlag(context, false)
             runCatching { context.stopService(Intent(context, GuardService::class.java)) }
         }
-
-        /**
-         * 从后台救回守护进程。
-         *
-         * 不能在后台直接 `startForegroundService`：Android 12+ 会抛
-         * `ForegroundServiceStartNotAllowedException`，静默失败。
-         * 这里复用急闹钟通道，让广播接收器在系统豁免窗口里把 :guard 真正拉起。
-         */
-        fun revive(context: Context) {
-            KeepAliveCore.fireNow(context, 1_000L)
-        }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)

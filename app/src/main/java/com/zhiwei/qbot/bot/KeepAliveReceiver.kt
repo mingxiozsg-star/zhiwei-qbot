@@ -26,13 +26,6 @@ class KeepAliveReceiver : BroadcastReceiver() {
         // 无论后续分支怎么走，下一发必须先排上
         KeepAliveCore.schedule(app)
 
-        // 守护进程补位：:guard 被单独回收时主进程通常还活着，闹钟会落到这里
-        if (GuardService.wanted(app) && !KeepAliveCore.isGuardAlive(app)) {
-            Logs.w("保活闹钟：守护不在，拉起")
-            runCatching { GuardService.start(app) }
-                .onFailure { Logs.e("保活闹钟拉起守护失败：${it.message}") }
-        }
-
         if (!KeepAliveCore.isAlive(app)) {
             Logs.w("保活闹钟：主服务不在，拉起")
             runCatching {

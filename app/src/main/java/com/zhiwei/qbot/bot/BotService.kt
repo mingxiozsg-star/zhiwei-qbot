@@ -67,17 +67,6 @@ class BotService : Service() {
         }
 
         /**
-         * 从后台救活服务。
-         *
-         * 直接 `startForegroundService` 在 Android 12+ 的后台会抛
-         * `ForegroundServiceStartNotAllowedException` 并静默失败。
-         * 所以后台场景统一走急闹钟，由广播在系统豁免窗口里真正拉起。
-         */
-        fun revive(context: Context) {
-            KeepAliveCore.fireNow(context, 1_000L)
-        }
-
-        /**
          * 只拉主服务，不动守护。
          * 守护进程内部调它，避免「守护拉起主服务 → 主服务又去拉起守护」的循环调用。
          */
@@ -130,6 +119,12 @@ class BotService : Service() {
         // 心跳：别的进程靠这个文件判断主服务死没死，比任何内存标记都可靠
         KeepAliveCore.beat(this)
         KeepAliveCore.schedule(this)
+        // 本服务可能是在闹钟豁免窗口里被单独拉起来的（守护没跟上来），
+        // 此刻仍处于允许启动前台服务的窗口内，立即把守护补回去，不必等 30 秒后的巡检。
+        if (GuardService.wanted(this) && !KeepAliveCore.isGuardAlive(this)) {
+            runCatching { GuardService.start(this) }
+                .onFailure { Logs.w("守护补位失败：${it.message}") }
+        }
         startNetworkWatch()
         stateJob = scope.launch {
             Runtime.snap.map { it.state }.distinctUntilChanged().collect { updateNotification() }
