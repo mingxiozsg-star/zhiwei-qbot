@@ -162,6 +162,12 @@ class BotService : Service() {
                 .onFailure { Logs.w("守护补位失败：${it.message}") }
         }
         startNetworkWatch()
+        // 把进程钉在「可感知」级别。
+        // 这是「挂悬浮窗就不断、一收后台就断」的唯一有效解：
+        // 之前所有保活手段都在保资源（CPU、WiFi、闹钟），而杀死连接的是**冻结**——
+        // 进程被 SIGSTOP 之后，WakeLock 还握着、心跳协程一行都跑不了。
+        // 一个可见窗口能把本进程的 oomAdj 抬到 PERCEPTIBLE，Freezer 就够不着它。
+        attachOverlay()
         stateJob = scope.launch {
             Runtime.snap.map { it.state }.distinctUntilChanged().collect { updateNotification() }
         }
@@ -268,6 +274,9 @@ class BotService : Service() {
         // 之前注册网络监听失败一次就再也不试了，等于这根「网络恢复立刻踢醒」的救命绳断了。
         // 每次巡检补一次，能补上就补上。
         if (netCallback == null) startNetworkWatch()
+        // 悬浮窗是进程等级的唯一保障，掉了就等于又回到「可被冻结」状态，每次巡检都补一遍。
+        // 用户中途才给权限也不用重启：授权后用户回到应用，下一次巡检（≤30 秒）就挂上了。
+        if (cfg.keepOverlay && !OverlayKeep.isAttached()) attachOverlay()
         // 系统在极端情况下会把持有的锁回收（例如被 Doze 深度压制后），发现没了就重新拿
         if (cfg.wakeLock && !KeepAliveCore.isLocked()) {
             Logs.w("守护：锁已丢失，重新获取")
@@ -371,6 +380,24 @@ class BotService : Service() {
         KeepAliveCore.lock(this)
     }
 
+    /**
+     * 挂载/摘除保活悬浮窗。
+     *
+     * 与 [Prefs.current] 的 keepOverlay 开关联动：用户可能在设置里关掉它。
+     * 这里再做一次开关判断，是因为巡检补挂时也必须尊重用户选择。
+     */
+    private fun attachOverlay() {
+        if (!Prefs.current.keepOverlay) {
+            OverlayKeep.stop()
+            return
+        }
+        if (!OverlayKeep.canShow(this)) {
+            Logs.w("保活悬浮窗：未授予悬浮窗权限，后台仍可能被系统冻结")
+            return
+        }
+        OverlayKeep.start(this)
+    }
+
     private fun releaseWakeLock() {
         KeepAliveCore.unlock()
     }
@@ -445,6 +472,8 @@ class BotService : Service() {
         stopping = true
         isRunning = false
         stopNetworkWatch()
+        // 服务停了必须摘掉窗口：孤儿悬浮窗会一直把进程留在可感知级别，白耗电
+        OverlayKeep.stop()
         gateway?.stop()
         gateway = null
         foreground = false
@@ -474,6 +503,9 @@ class BotService : Service() {
         guardJob?.cancel()
         runCatching { gateway?.stop() }
         gateway = null
+        // 被系统回收时不清心跳（否则守护会以为用户关了），但要摘掉窗口：
+        // 进程都要没了，窗口留着只会让系统记一笔异常
+        OverlayKeep.stop()
         releaseWakeLock()
         // 只有用户明确点了停止才清心跳；被系统杀掉时不能清，
         // 否则守护进程会以为「用户关了」，再也不拉起

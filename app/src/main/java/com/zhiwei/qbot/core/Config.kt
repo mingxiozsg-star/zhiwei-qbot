@@ -471,6 +471,15 @@ data class Config(
     val aiC2c: Boolean = true,
     val autoStart: Boolean = true,
     val wakeLock: Boolean = true,
+    /**
+     * 保活悬浮窗。
+     *
+     * 这是「后台断连」的最终解法，默认开。
+     * 原理不是省电，是进程等级：持有可见窗口的进程会被标为 PERCEPTIBLE，
+     * 而 Android 12+ 的 Cached Apps Freezer 只冻结 CACHED 及以下的进程。
+     * 换句话说，没有窗口时进程会被 SIGSTOP，WakeLock 握得再死也跑不了一行代码。
+     */
+    val keepOverlay: Boolean = true,
     val notifyOnMessage: Boolean = false,
     val verbose: Boolean = true,
     val onboarded: Boolean = false
@@ -502,6 +511,7 @@ data class Config(
             .put("aiC2c", aiC2c)
             .put("autoStart", autoStart)
             .put("wakeLock", wakeLock)
+            .put("keepOverlay", keepOverlay)
             .put("notifyOnMessage", notifyOnMessage)
             .put("verbose", verbose)
             .put("onboarded", onboarded)
@@ -540,6 +550,7 @@ data class Config(
                 aiC2c = o.flag("aiC2c", true),
                 autoStart = o.flag("autoStart", true),
                 wakeLock = o.flag("wakeLock", true),
+                keepOverlay = o.flag("keepOverlay", true),
                 notifyOnMessage = o.flag("notifyOnMessage"),
                 verbose = o.flag("verbose", true),
                 onboarded = o.flag("onboarded")

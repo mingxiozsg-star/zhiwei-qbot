@@ -20,6 +20,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.zhiwei.qbot.bot.BotService
+import com.zhiwei.qbot.bot.OverlayKeep
 import com.zhiwei.qbot.bot.Runtime
 import com.zhiwei.qbot.core.Prefs
 import com.zhiwei.qbot.util.KeepAlive
@@ -48,6 +49,7 @@ fun PermsScreen(onBack: () -> Unit) {
     val battery = remember(tick) { KeepAlive.ignoringBattery(ctx) }
     val files = remember(tick) { KeepAlive.hasAllFiles() }
     val overlay = remember(tick) { KeepAlive.canOverlay(ctx) }
+    val overlayAttached = remember(tick) { OverlayKeep.isAttached() }
 
     Page(title = "权限与保活", subtitle = "少一项都可能半夜掉线", onBack = onBack) {
         CardBox {
@@ -98,12 +100,24 @@ fun PermsScreen(onBack: () -> Unit) {
 
         SectionTitle("按需开")
         PermRow(
-            title = "后台弹出界面",
-            desc = "悬浮窗权限。部分 ROM 靠它才允许服务在后台拉起界面",
+            title = "悬浮窗权限",
+            desc = if (cfg.keepOverlay) "保活悬浮窗靠它把进程钉在可感知级别，这是后台不断连的关键" else "已关闭保活悬浮窗，后台可能被系统冻结",
             ok = overlay,
             action = "去开",
             onClick = { activity?.let { KeepAlive.requestOverlay(it) } }
         )
+        ToggleRow(
+            title = "保活悬浮窗",
+            desc = if (overlayAttached) "已挂载（1×1 不可见，不挡操作），后台冻结对它无效"
+            else if (!overlay) "需要先授予上面的悬浮窗权限"
+            else "开启后立即挂载，进程不再被系统冻结",
+            checked = cfg.keepOverlay
+        ) { on ->
+            Prefs.update { it.copy(keepOverlay = on) }
+            Prefs.saveNow()
+            // 立即生效：直接操作窗口，不等下一次 30 秒巡检
+            if (on) OverlayKeep.start(ctx) else OverlayKeep.stop()
+        }
         PermRow(
             title = "访问所有文件",
             desc = "AI 要发文件、发图时必需；只发文字可以不接",
@@ -116,7 +130,7 @@ fun PermsScreen(onBack: () -> Unit) {
         CardBox {
             Hint("· 电池白名单是「允许后台运行」，跳过去之后选「不限制/允许」。")
             Hint("· 自启动在 MIUI、ColorOS、OriginOS 上名字不一样，跳不到就手动去「设置 → 应用 → 知微QQ机器人」里找。")
-            Hint("· 后台弹出界面不是必须，但如果你的机型一切屏就断，建议开上。")
+            Hint("· 保活悬浮窗是后台不断连的关键：它挂一个 1×1 的不可见窗口，把进程钉在「可感知」级别，系统的冻结机制就够不着你。关掉它，后台仍会断。")
             Hint("· 所有权限只用于让机器人稳定在线，应用不采集任何数据，配置只存本机。")
         }
 

@@ -107,6 +107,12 @@ class GuardService : Service() {
         createChannel()
         goForeground()
         acquireWakeLock()
+        // 守护进程也是独立进程，同样会被冻结。
+        // 它被冻住的后果是：主进程真死了也没人拉，双进程保活退化成单进程。
+        // 每个进程的 oomAdj 各自独立，所以每个进程都得自己挂一个可见窗口。
+        if (Prefs.current.keepOverlay && OverlayKeep.canShow(this)) {
+            OverlayKeep.start(this)
+        }
         KeepAliveCore.guardBeat(this)
         // 守护进程自己也排闹钟：主进程死了、闹钟接收器又在主进程时，
         // 这条独立进程里的闹钟就是最后一道保险
@@ -249,6 +255,8 @@ class GuardService : Service() {
     override fun onDestroy() {
         running = false
         releaseWakeLock()
+        // 每个进程的窗口各自独立，守护退出时必须摘掉自己那个
+        OverlayKeep.stop()
         scope.cancel()
         // 只有「用户还要它跑」且「守护开关仍开着」时才自愈；否则会变成死循环重启。
         // userEnabled 这一层是必须的：writeFlag 只表达「守护自身」，不表达「用户意图」，
