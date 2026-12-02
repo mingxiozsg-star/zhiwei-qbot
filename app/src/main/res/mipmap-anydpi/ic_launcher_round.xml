@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Android 7.x 及以下的圆形图标兜底。
+  底色层用 oval，上面两层（渐变背景 + 气泡前景）保持原样；
+  遮罩不会被逐层裁切，所以外观与方形图标一致，这是低版本上的常规做法。
+-->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="oval">
+            <solid android:color="#120D1E" />
+        </shape>
+    </item>
+    <item android:drawable="@drawable/ic_launcher_background" />
+    <item android:drawable="@drawable/ic_launcher_foreground" />
+</layer-list>

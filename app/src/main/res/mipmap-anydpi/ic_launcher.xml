@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Android 7.x 及以下的兜底图标（没有自适应图标机制）。
+  直接叠 background + foreground 两个 vector，再套一层圆角遮罩，
+  这样低版本也拿到完整图形，而不是变成"只有一个气泡"或黑方块。
+-->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="rectangle">
+            <corners android:radius="18dp" />
+            <solid android:color="#120D1E" />
+        </shape>
+    </item>
+    <item android:drawable="@drawable/ic_launcher_background" />
+    <item android:drawable="@drawable/ic_launcher_foreground" />
+</layer-list>
