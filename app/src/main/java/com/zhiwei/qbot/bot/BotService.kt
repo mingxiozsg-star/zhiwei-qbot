@@ -147,7 +147,11 @@ class BotService : Service() {
         isRunning = true
         createChannel()
         goForeground("正在启动…")
-        Brain.reconnectHook = { reconnectGateway("应用内请求") }
+        // 应用内 /重连：优先原地换连接（保留会话），只有网关本身没跑时才重建
+        Brain.reconnectHook = {
+            val g = gateway
+            if (g != null && g.isRunning()) g.forceReconnect("应用内请求") else reconnectGateway("应用内请求")
+        }
         // 心跳：别的进程靠这个文件判断主服务死没死，比任何内存标记都可靠
         KeepAliveCore.beat(this)
         KeepAliveCore.schedule(this)
@@ -202,10 +206,11 @@ class BotService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_RECONNECT -> {
-                // 优先原地踢连接：重建网关会丢掉会话，代价大；
-                // 只有网关本身没了才真去重建。
+                // 用户/外部明确要求重连：必须真的换一条连接。
+                // 之前这里走 connectNow，而 connectNow 在「socket 还在且刚有数据」时会跳过，
+                // 于是用户点了重连、界面毫无变化，看起来就是「点了没用」。
                 val g = gateway
-                if (g != null && g.isRunning()) g.connectNow("外部请求重连") else reconnectGateway("外部请求重连")
+                if (g != null && g.isRunning()) g.forceReconnect("外部请求重连") else reconnectGateway("外部请求重连")
                 return START_STICKY
             }
             else -> {
@@ -223,7 +228,7 @@ class BotService : Service() {
                 ensureRunning()
                 // 闹钟唤醒时 service 已经在跑，ensureRunning 会直接返回，
                 // 但长连接可能已经半死（socket 还在、ACK 早停了）。
-                // connectNow 只在 ACK 超过 30 秒没更新时才真重连，正好当「唤醒即体检」用。
+                // connectNow 只在「静默超过两拍心跳」时才真重连，正好当「唤醒即体检」用。
                 gateway?.connectNow("保活唤醒")
             }
         }
@@ -281,7 +286,8 @@ class BotService : Service() {
             snap.state == Runtime.State.ONLINE &&
                 g.silentMs() > maxOf(g.heartbeatMs() * 2 + 60_000L, 180_000L) -> {
                 Logs.w("守护：${g.silentMs() / 1000}s 无服务端数据，判定假在线，踢一次")
-                g.connectNow("假在线巡检")
+                // 这里已经确认连接不可用，直接换，不走 connectNow 的「看着还活就跳过」
+                g.forceReconnect("假在线巡检")
             }
             snap.state == Runtime.State.RECONNECTING &&
                 System.currentTimeMillis() - snap.since > 5 * 60_000L -> {
@@ -315,7 +321,20 @@ class BotService : Service() {
         if (netCallback != null) return
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
         val cb = object : ConnectivityManager.NetworkCallback() {
+            /**
+             * registerDefaultNetworkCallback 注册后会**立刻**回调一次当前网络，
+             * 那次并不是"网络恢复"。旧代码不区分，服务一启动就被自己的回调踢一脚，
+             * 刚建立的连接白扔。
+             * 这里用首次标记把"注册瞬间的回调"和真正的网络切换分开。
+             */
+            private var first = true
+
             override fun onAvailable(network: Network) {
+                if (first) {
+                    first = false
+                    Logs.i("网络监听就绪（忽略注册瞬间的回调）")
+                    return
+                }
                 Logs.i("网络恢复，踢一下网关")
                 KeepAliveCore.beat(this@BotService)
                 gateway?.connectNow("网络恢复")
