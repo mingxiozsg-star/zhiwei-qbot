@@ -2,9 +2,11 @@ package com.zhiwei.qbot.bot
 
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.PixelFormat
-import android.graphics.RectF
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -14,6 +16,8 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
 import com.zhiwei.qbot.core.Logs
 
 /**
@@ -27,22 +31,47 @@ import com.zhiwei.qbot.core.Logs
  *
  * 而系统判定进程优先级的唯一硬依据是 oomAdj / importance：
  * 持有一个可见窗口，进程就会被标为 IMPORTANCE_PERCEPTIBLE，Freezer 只冻结 CACHED 及以下。
- * 所以这个窗口同时是「保活装置」和「状态面板」，不是为了好看才挂的。
  *
- * 【两种形态都保持可见】
- * 折叠态 54dp 圆球、展开态 248dp 面板，都是真实可见窗口，
- * 所以保活效果不依赖是否展开 —— 用户收起它，进程照样不会被冻结。
+ * 【为什么主进程和 :guard 进程要挂不同的东西】
+ * oomAdj 是**按进程**计算的：:guard 挂了窗口，主进程依然是 Cached。
+ * 所以两个进程都得挂。但只有**主进程**该显示界面 —— :guard 只是保活，它和 UI 无关。
+ * 早前两个进程都挂完整 UI，用户屏幕上就会出现两个可交互的悬浮窗（其中一个的数据永远是空的，
+ * 因为 :guard 里没有 Runtime 状态）。现在按进程分流：
+ * - 主进程：完整的小球 + 面板；
+ * - :guard：1x1 全透明窗口，只保活、不显示、不可点。
+ *
+ * 【无障碍】
+ * 面板必须是真实的 View 层级（TextView / Button），不能用 Canvas 手绘 ——
+ * 手绘图元没有无障碍节点，TalkBack 触摸探索读不到任何内容，读屏用户等于用不了一个黑块。
  */
 object OverlayKeep {
-
     /** WindowManager 必须在有 Looper 的线程操作，统一回主线程 */
     private val main = Handler(Looper.getMainLooper())
 
     private var wm: WindowManager? = null
     private var host: OverlayHost? = null
+    private var ghost: View? = null
 
     @Volatile
     private var attached = false
+
+    /**
+     * 进程名。只在启动时算一次，之后复用 ——
+     * Application.getProcessName 在 P 以下不存在，用 /proc/self/cmdline 兜底。
+     */
+    private fun processName(): String = runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            android.app.Application.getProcessName().orEmpty()
+        } else {
+            java.io.File("/proc/self/cmdline").readText().trim('\u0000', '\n', ' ')
+        }
+    }.getOrDefault("")
+
+    /** 是否主进程。:guard 的进程名是 "包名:guard"，主进程就等于包名 */
+    private fun isMainProcess(context: Context): Boolean {
+        val proc = processName()
+        return proc.isEmpty() || proc == context.packageName
+    }
 
     /** 是否持有悬浮窗权限。Android 6 以下没有这个机制，按有权限处理 */
     fun canShow(context: Context): Boolean = runCatching {
@@ -53,30 +82,65 @@ object OverlayKeep {
 
     fun start(context: Context) {
         val app = context.applicationContext
-        main.post { attach(app) }
+        val ui = isMainProcess(app)
+        val job = Runnable { if (ui) attach(app) else attachGhost(app) }
+        // 已在主线程就直接干：onDestroy 里 post 出去的消息很可能永远不被处理
+        if (Looper.myLooper() == Looper.getMainLooper()) job.run() else main.post(job)
+    }
+
+    /** :guard 进程专用：1x1 全透明，只为把该进程的 oomAdj 抬上去 */
+    private fun attachGhost(app: Context) {
+        if (ghost != null) return
+        if (!canShow(app)) return
+        runCatching {
+            val manager = app.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            val v = View(app).apply {
+                setBackgroundColor(Color.TRANSPARENT)
+                // 不让它进无障碍树：它对用户没有任何意义，只会干扰读屏探索
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }
+            val params = WindowManager.LayoutParams(
+                1, 1, overlayType(),
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = 0
+                y = 0
+                // alpha 必须大于 0，否则系统按"不可见"处理，保活就失效了
+                alpha = 0.01f
+                setTitle("zhiwei:qbot:keepalive-ghost")
+            }
+            manager.addView(v, params)
+            // 必须记住 manager：detach() 靠 wm 移除 ghost，
+            // 上一版没赋值，:guard 进程里的隐形窗口永远删不掉（泄漏）。
+            wm = manager
+            ghost = v
+            attached = true
+            Logs.i("守护进程保活窗口已挂载（隐形，不显示界面）")
+        }.onFailure { Logs.e("守护进程保活窗口添加失败：${it.message}") }
     }
 
     private fun attach(app: Context) {
-        if (attached) return
+        if (host != null) return
         if (!canShow(app)) {
             Logs.w("保活悬浮窗：没有悬浮窗权限，跳过（后台仍会被系统冻结）")
             return
         }
         runCatching {
             val manager = app.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-            val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-            } else {
-                @Suppress("DEPRECATION")
-                WindowManager.LayoutParams.TYPE_PHONE
-            }
             val v = OverlayHost(app)
             val params = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.WRAP_CONTENT,
-                type,
+                overlayType(),
+                // 不加 FLAG_NOT_TOUCHABLE：这个窗口必须能点、能拖。
+                // 也不加 FLAG_LAYOUT_NO_LIMITS：交给系统裁剪，比自己算边界可靠。
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
                 PixelFormat.TRANSLUCENT
             ).apply {
                 gravity = Gravity.TOP or Gravity.START
@@ -92,15 +156,25 @@ object OverlayKeep {
         }.onFailure { Logs.e("保活悬浮窗添加失败：${it.message}") }
     }
 
+    private fun overlayType(): Int =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+
     fun stop() {
-        main.post { detach() }
+        if (Looper.myLooper() == Looper.getMainLooper()) detach() else main.post { detach() }
     }
 
     private fun detach() {
         val v = host
         val m = wm
+        val g = ghost
         host = null
         wm = null
+        ghost = null
         attached = false
         if (v != null && m != null) {
             v.release()
@@ -108,47 +182,107 @@ object OverlayKeep {
                 .onFailure { Logs.w("保活悬浮窗移除失败：${it.message}") }
             Logs.i("保活悬浮窗已移除")
         }
+        if (g != null && m != null) {
+            runCatching { m.removeViewImmediate(g) }
+        }
     }
 
     /** 展开/收起，供外部（例如通知栏动作）调用 */
     fun toggle() {
-        main.post { host?.toggleExpanded() }
+        if (Looper.myLooper() == Looper.getMainLooper()) host?.toggleExpanded()
+        else main.post { host?.toggleExpanded() }
     }
 }
 
 /**
- * 悬浮窗根容器：自己画内容、自己处理拖动与展开动画。
+ * 悬浮窗根容器：负责形态切换与拖动。
  *
- * 用纯 View 而不是 ComposeView 的原因：
- * 悬浮窗要常驻，Compose 需要一个带 LifecycleOwner / SavedStateRegistry 的宿主持有
- * ComposeView 才不会在配置变化后崩；为一个面板搭整套宿主不划算，
- * 而这套面板只有几个圆角矩形和文字，用 Canvas 画更确定、更省内存。
+ * 内容本身用真实 View（TextView / 自定义按钮），不用 Canvas 手绘 ——
+ * 手绘的图元对无障碍服务完全不可见，TalkBack 用户只能摸到一片空白。
  */
 private class OverlayHost(
     context: Context
 ) : FrameLayout(context) {
+
     private var expanded = false
     private val ball: BallView
     private val panel: PanelView
-    /** 当前显示的视图；切换时做动画 */
     private var current: View
     private var lastX = 0f
     private var lastY = 0f
     private var downX = 0f
     private var downY = 0f
+    /** 面板拖动是否已成立：一旦判定为拖动，就吞掉后续事件，避免误触按钮 */
+    private var dragging = false
+    /** 手势是否起手在可点控件上：是则整段交给子 View，绝不拖动窗口 */
+    private var downOnChild = false
+
     init {
-        setBackgroundColor(0x00000000)
+        setBackgroundColor(Color.TRANSPARENT)
         ball = BallView(context)
         panel = PanelView(context, onCollapse = { setExpanded(false) })
         current = ball
         addView(ball, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
-        ball.setOnTouchListener { _, e -> handleBallTouch(e) }
+        ball.setOnTouchListener { _, e -> handleTouch(e, ball, expandOnTap = true) }
+        // 读屏双击触发的是 performClick，不会经过 OnTouchListener；
+        // 缺这一行，TalkBack 用户点不动这颗球。
+        ball.setOnClickListener { setExpanded(true) }
     }
+
     fun toggleExpanded() = setExpanded(!expanded)
+
     fun release() {
-        // 面板可能一次都没展开过（从未 addView），onDetachedFromWindow 不会触发，
-        // 必须显式退订，否则 Runtime 会一直持有这个已丢弃的 View。
         panel.release()
+    }
+
+    /**
+     * 面板拖动。
+     *
+     * 不能用 setOnTouchListener —— 那会**抢在子 View 之前消费事件**，
+     * 面板里的「重连」「收起」「✕」就永远收不到点击了（上一版正是这个问题）。
+     * 正确做法是覆写 dispatchTouchEvent：先看是不是落在可点控件上，
+     * 不是才当作拖动处理。
+     */
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (expanded) {
+            val target = panel.hitChild(ev.x, ev.y)
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    lastX = ev.rawX
+                    lastY = ev.rawY
+                    downX = ev.rawX
+                    downY = ev.rawY
+                    dragging = false
+                    downOnChild = target != null
+                    // 落在按钮上：放行给子 View。
+                    // 落在空白处：必须自己吃掉并返回 true ——
+                    // 返回 false 的话这个窗口就不再接收后续 MOVE，拖不动。
+                    if (downOnChild) return super.dispatchTouchEvent(ev)
+                    return true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    // 起手在按钮上：整段手势都归子 View，不许中途变成拖动
+                    if (downOnChild) return super.dispatchTouchEvent(ev)
+                    val dx = ev.rawX - lastX
+                    val dy = ev.rawY - lastY
+                    val moved = Math.abs(ev.rawX - downX) > 12 || Math.abs(ev.rawY - downY) > 12
+                    if (moved) dragging = true
+                    if (dragging) {
+                        moveBy(dx.toInt(), dy.toInt())
+                        lastX = ev.rawX
+                        lastY = ev.rawY
+                        return true
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    val wasDrag = dragging
+                    dragging = false
+                    downOnChild = false
+                    if (wasDrag) return true
+                }
+            }
+        }
+        return super.dispatchTouchEvent(ev)
     }
 
     private fun setExpanded(on: Boolean) {
@@ -160,22 +294,18 @@ private class OverlayHost(
         if (to.parent == null) {
             addView(to, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
         }
-        // 窗口是 WRAP_CONTENT：形态一换尺寸就变，靠近屏幕右下角时会被裁掉，
-        // 所以每次切换都把窗口位置夹回安全区（圆球在角落点开面板是最常见的场景）。
         clampWindowToScreen()
         to.alpha = 0f
         to.scaleX = if (on) 0.80f else 1.15f
         to.scaleY = if (on) 0.80f else 1.15f
         to.pivotX = if (on) 0f else to.width / 2f
         to.pivotY = if (on) 0f else to.height / 2f
-
         to.animate()
             .alpha(1f)
             .scaleX(1f)
             .scaleY(1f)
             .setDuration(if (on) 210L else 150L)
             .start()
-
         from.animate()
             .alpha(0f)
             .scaleX(if (on) 0.72f else 1f)
@@ -186,24 +316,30 @@ private class OverlayHost(
                 if (from !== current) removeView(from)
             }
             .start()
-
-        if (on) panel.startTicking() else panel.stopTicking()
+        if (on) {
+            panel.startTicking()
+            // 必须等一帧再播报：刚 addView 完还没测量布局，
+            // 部分机型此时发无障碍事件会被丢掉
+            panel.post { panel.announceState() }
+        } else {
+            panel.stopTicking()
+        }
     }
 
     /**
-     * 拖动 + 点击的区分。
+     * 拖动 + 点击。
      *
      * 关键点：**返回值必须始终是 true**。拖动后若返回 false，
-     * 系统会判这次手势"未消费"，后续 MOVE 不再送到这里，球就拖不动了。
+     * 系统会判这次手势"未消费"，后续 MOVE 不再送到这里，就拖不动了。
      */
-    private fun handleBallTouch(e: MotionEvent): Boolean {
+    private fun handleTouch(e: MotionEvent, target: View, expandOnTap: Boolean): Boolean {
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 lastX = e.rawX
                 lastY = e.rawY
                 downX = e.rawX
                 downY = e.rawY
-                ball.animate().scaleX(0.92f).scaleY(0.92f).setDuration(80).start()
+                target.animate().scaleX(0.96f).scaleY(0.96f).setDuration(80).start()
             }
             MotionEvent.ACTION_MOVE -> {
                 val dx = e.rawX - lastX
@@ -215,10 +351,9 @@ private class OverlayHost(
                 }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                ball.animate().scaleX(1f).scaleY(1f).setDuration(120).start()
-                // 位移小于阈值才算点击，否则拖两下就误展开
+                target.animate().scaleX(1f).scaleY(1f).setDuration(120).start()
                 val moved = Math.abs(e.rawX - downX) > 12 || Math.abs(e.rawY - downY) > 12
-                if (!moved && e.actionMasked == MotionEvent.ACTION_UP) {
+                if (!moved && e.actionMasked == MotionEvent.ACTION_UP && expandOnTap) {
                     setExpanded(true)
                 }
             }
@@ -227,30 +362,24 @@ private class OverlayHost(
     }
 
     private fun moveBy(dx: Int, dy: Int) {
-        shift(dx, dy)
-    }
-    /** 只对 x/y 做增量偏移，并把结果夹在屏幕内 */
-    private fun shift(dx: Int, dy: Int) {
         val manager = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return
         val lp = layoutParams as? WindowManager.LayoutParams ?: return
-        // 夹在屏幕内：FLAG_LAYOUT_NO_LIMITS 下系统不管越界，拖出去就再也拖不回来了
-        val dm = resources.displayMetrics
-        val maxX = (dm.widthPixels - width).coerceAtLeast(0)
-        val maxY = (dm.heightPixels - height).coerceAtLeast(0)
-        lp.x = (lp.x + dx).coerceIn(0, maxX)
-        lp.y = (lp.y + dy).coerceIn(0, maxY)
+        lp.x += dx
+        lp.y += dy
         runCatching { manager.updateViewLayout(this, lp) }
     }
+
     /**
      * 形态切换后按新尺寸把窗口夹回屏幕。
-     * 依赖 getWidth 拿不到未测量视图的真实尺寸，所以直接用两种形态的固定尺寸算。
+     * getWidth 对未测量视图不可靠，所以直接用两种形态的固定尺寸算。
      */
     private fun clampWindowToScreen() {
         val manager = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return
         val lp = layoutParams as? WindowManager.LayoutParams ?: return
         val dm = resources.displayMetrics
-        val targetW = if (expanded) panel.widthPx else ball.ballSize
-        val targetH = if (expanded) panel.heightPx else ball.ballSize
+        // 面板高度是 WRAP_CONTENT，量不出来；用屏幕高度兜底，宁可不动也不要算错
+        val targetW = if (expanded) panel.panelWidth else ball.ballSize
+        val targetH = if (expanded) 0 else ball.ballSize
         val nx = lp.x.coerceIn(0, (dm.widthPixels - targetW).coerceAtLeast(0))
         val ny = lp.y.coerceIn(0, (dm.heightPixels - targetH).coerceAtLeast(0))
         if (nx == lp.x && ny == lp.y) return
@@ -264,7 +393,7 @@ private class OverlayHost(
  * 折叠态：一颗圆球，中间两只会随状态变色的小眼睛。
  *
  * 「可见」这件事本身就是功能：用户能看见它、能拖它、能点它，
- * 而系统看见的是一个可见窗口 —— 进程因此拿不到 Cached 等级。
+      * 而系统看见的是一个可见窗口 —— 进程因此拿不到 Cached 等级。
  */
 private class BallView(context: Context) : View(context) {
 
@@ -290,7 +419,6 @@ private class BallView(context: Context) : View(context) {
         val cy = height / 2f
         val r = width / 2f - 2 * d
 
-        // 外发光：在线更亮，状态一眼可辨，不必读文字
         canvas.drawCircle(
             cx, cy, r + 1.5f * d,
             Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -300,9 +428,7 @@ private class BallView(context: Context) : View(context) {
                 alpha = if (online) 90 else 45
             }
         )
-
         canvas.drawCircle(cx, cy, r, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF161224.toInt() })
-
         canvas.drawCircle(
             cx, cy, r,
             Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -312,8 +438,6 @@ private class BallView(context: Context) : View(context) {
                 alpha = if (online) 230 else 120
             }
         )
-
-        // 两只眼睛
         val eye = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = accent }
         val gap = r * 0.30f
         val eyeR = r * 0.17f
@@ -322,49 +446,78 @@ private class BallView(context: Context) : View(context) {
     }
 
     /**
-     * 状态一变就重绘：球上的颜色必须实时反映在线与否。
-     *
-     * 必须在 attach/detach 成对注册/退订 —— 展开面板时球会被 removeView，
-     * 收起时再 addView 回来；只在 init 注册一次的话，回来的球就是个死球，颜色永远不变。
+     * 状态一变就重绘。
+     * 必须在 attach/detach 成对注册 —— 展开面板时球会被 removeView，
+     * 收起时再 addView 回来；只在 init 注册一次的话，回来的球就是个死球。
      */
     private var cancel: (() -> Unit)? = null
+
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         cancel?.invoke()
-        cancel = Runtime.addListener { post { invalidate() } }
+        cancel = Runtime.addListener {
+            // 读屏描述也要跟着状态变，否则 TalkBack 永远念「已停止」。
+            // 静止时不去改，避免每秒都甩一条无障碍事件打扰读屏。
+            post { syncDesc(); invalidate() }
+        }
+        // 读屏：让球本身可被念出来，并告诉用户它是可点击的
+        isClickable = true
+        isFocusable = true
+        syncDesc()
     }
+
+    /** 描述只在文案真变时赋值 */
+    private fun syncDesc() {
+        val text = "知微机器人悬浮窗，${stateLabel()}，双击展开面板"
+        if (contentDescription != text) contentDescription = text
+    }
+
     override fun onDetachedFromWindow() {
         cancel?.invoke()
         cancel = null
         super.onDetachedFromWindow()
+    }
+
+    private fun stateLabel(): String = when (Runtime.snap.value.state) {
+        Runtime.State.ONLINE -> "在线"
+        Runtime.State.CONNECTING -> "连接中"
+        Runtime.State.RECONNECTING -> "重连中"
+        Runtime.State.ERROR -> "出错"
+        Runtime.State.STOPPED -> "已停止"
     }
 }
 
 /**
  * 展开态：运行面板。
  *
- * 内容克制在「一眼判断好不好」的范围内：状态、收/发/失败、静默时长、重连/收起。
- * 不放设置项 —— 那是应用本体的活。
+ * 全部使用真实 View，提供无障碍语义。上一版是 Canvas 手绘，
+ * TalkBack 触摸探索摸到的是一片空白 —— 对读屏用户而言这个面板根本不存在。
  */
 private class PanelView(
     context: Context,
     private val onCollapse: () -> Unit
-) : View(context) {
+) : LinearLayout(context) {
 
     private val d = resources.displayMetrics.density
-    val widthPx = (248 * d).toInt()
-    val heightPx = (188 * d).toInt()
+    /** 面板固定宽度。高度交给内容撑开（WRAP_CONTENT），不再硬编码 */
+    val panelWidth = (280 * d).toInt()
 
-    /** 三个可点区域：右上角 X、重连、收起。坐标在 onDraw 里算 */
-    private val hit = Array(3) { RectF() }
+    private val tvBadge: TextView
+    private val tvName: TextView
+    private val tvState: TextView
+    private val tvDetail: TextView
+    private val tvRecv: TextView
+    private val tvSent: TextView
+    private val tvFails: TextView
+    private val tvDur: TextView
+    private val btnClose: TextView
+    private val btnReconnect: TextView
+    private val btnCollapse: TextView
+
     private var ticker: Runnable? = null
-    /**
-     * 状态一变就重绘，与 500ms 计时器互补。
-     *
-     * 成对写在 attach/detach：面板会随展开/收起反复 addView/removeView，
-     * 只在 init 注册一次的话，第二次展开回来就再也不刷新了。
-     */
     private var cancel: (() -> Unit)? = null
+    private var canceled = false
+
     private fun accentOf(state: Runtime.State): Int = when (state) {
         Runtime.State.ONLINE -> 0xFF5FD6FF.toInt()
         Runtime.State.CONNECTING, Runtime.State.RECONNECTING -> 0xFFFFC24B.toInt()
@@ -372,16 +525,215 @@ private class PanelView(
         else -> 0xFF9B95B3.toInt()
     }
 
+    private fun label(size: Float, color: Int, bold: Boolean = false) = TextView(context).apply {
+        textSize = size
+        setTextColor(color)
+        if (bold) setTypeface(typeface, Typeface.BOLD)
+        includeFontPadding = false
+    }
+
+    init {
+        orientation = VERTICAL
+        val pad = (16 * d).toInt()
+        setPadding(pad, pad, pad, pad)
+        background = GradientDrawable().apply {
+            setColor(0xFA151023.toInt())
+            cornerRadius = 18 * d
+            setStroke((1.2f * d).toInt(), 0xFF3A3154.toInt())
+        }
+
+        // —— 标题行 ——
+        val header = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        tvBadge = TextView(context).apply {
+            text = "●"
+            textSize = 13f
+            setTextColor(0xFF5FD6FF.toInt())
+            includeFontPadding = false
+        }
+        tvName = label(17f, 0xFFFFFFFF.toInt(), bold = true).apply { text = "知微" }
+        val spacer = View(context).apply { layoutParams = LayoutParams(0, 1, 1f) }
+        btnClose = TextView(context).apply {
+            text = "✕"
+            textSize = 18f
+            setTextColor(0xFFC9C4DA.toInt())
+            gravity = Gravity.CENTER
+            isClickable = true
+            isFocusable = true
+            contentDescription = "收起面板"
+            setOnClickListener { onCollapse() }
+            layoutParams = LayoutParams((40 * d).toInt(), (40 * d).toInt())
+        }
+        header.addView(tvBadge)
+        header.addView(tvName, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { leftMargin = (8 * d).toInt() })
+        header.addView(spacer)
+        header.addView(btnClose)
+        addView(header)
+
+        // —— 状态 + 详情 ——
+        tvState = label(20f, 0xFF5FD6FF.toInt(), bold = true).apply {
+            text = "已停止"
+            setPadding(0, (12 * d).toInt(), 0, 0)
+        }
+        tvDetail = label(13f, 0xFFB9B3CC.toInt()).apply {
+            text = "未启动"
+            setPadding(0, (4 * d).toInt(), 0, 0)
+        }
+        addView(tvState)
+        addView(tvDetail)
+
+        // —— 三格数据 ——
+        val stats = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            setPadding(0, (16 * d).toInt(), 0, 0)
+        }
+        fun makeCell(title: String): TextView {
+            val box = LinearLayout(context).apply {
+                orientation = VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val caption = label(12f, 0xFFB9B3CC.toInt()).apply { text = title }
+            val value = label(22f, 0xFFFFFFFF.toInt(), bold = true).apply { text = "0" }
+            box.addView(caption)
+            box.addView(value)
+            stats.addView(box)
+            return value
+        }
+        tvRecv = makeCell("收到")
+        tvSent = makeCell("发送")
+        tvFails = makeCell("失败")
+        addView(stats)
+
+        // —— 在线时长 ——
+        tvDur = label(13f, 0xFFB9B3CC.toInt()).apply {
+            text = "服务未运行"
+            setPadding(0, (14 * d).toInt(), 0, 0)
+        }
+        addView(tvDur)
+
+        // —— 底部按钮：48dp 高，达到无障碍最小触摸目标 ——
+        val buttons = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            setPadding(0, (16 * d).toInt(), 0, 0)
+        }
+        btnReconnect = TextView(context).apply {
+            text = "重连"
+            textSize = 15f
+            setTextColor(0xFF12060D.toInt())
+            gravity = Gravity.CENTER
+            setTypeface(typeface, Typeface.BOLD)
+            background = GradientDrawable().apply {
+                setColor(0xFFFF5C9D.toInt())
+                cornerRadius = 16 * d
+            }
+            isClickable = true
+            isFocusable = true
+            contentDescription = "立即重连网关"
+            setOnClickListener { BotService.reconnect(context) }
+            layoutParams = LinearLayout.LayoutParams(0, (48 * d).toInt(), 1f).apply {
+                rightMargin = (10 * d).toInt()
+            }
+        }
+        btnCollapse = TextView(context).apply {
+            text = "收起"
+            textSize = 15f
+            setTextColor(0xFFE4E0F0.toInt())
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                setColor(0xFF241D3B.toInt())
+                cornerRadius = 16 * d
+                setStroke((1.2f * d).toInt(), 0xFF4A3F6B.toInt())
+            }
+            isClickable = true
+            isFocusable = true
+            contentDescription = "收起为小球"
+            setOnClickListener { onCollapse() }
+            layoutParams = LinearLayout.LayoutParams(0, (48 * d).toInt(), 1f)
+        }
+        buttons.addView(btnReconnect)
+        buttons.addView(btnCollapse)
+        addView(buttons)
+
+        refresh()
+    }
+
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        setMeasuredDimension(widthPx, heightPx)
+        super.onMeasure(
+            MeasureSpec.makeMeasureSpec(panelWidth, MeasureSpec.EXACTLY),
+            heightMeasureSpec
+        )
+    }
+
+    /**
+     * 触点是否落在可点控件上。
+     * 给 OverlayHost.dispatchTouchEvent 用：落在这里就放行给子 View，
+     * 否则当作拖动，避免抢掉按钮的点击。
+     */
+    fun hitChild(x: Float, y: Float): View? {
+        val targets = arrayOf(btnClose, btnReconnect, btnCollapse)
+        for (v in targets) {
+            // v.left/top 是相对**各自父容器**的：btnClose 在 header 里、
+            // btnReconnect 在 buttons 里，直接拿来和面板坐标比会全部算错。
+            // 必须逐层累加到 panel 的坐标系。
+            var px = 0f
+            var py = 0f
+            var cur: View? = v
+            while (cur != null && cur !== this) {
+                px += cur.left
+                py += cur.top
+                cur = cur.parent as? View
+            }
+            if (x >= px && x <= px + v.width && y >= py && y <= py + v.height) return v
+        }
+        return null
+    }
+
+    /** 把最新状态写进 TextView，而不是每次 invalidate 重画 */
+    private fun refresh() {
+        val snap = Runtime.snap.value
+        val accent = accentOf(snap.state)
+        tvBadge.setTextColor(accent)
+        tvState.setTextColor(accent)
+        tvName.text = snap.botName.ifBlank { "知微" }
+        tvState.text = when (snap.state) {
+            Runtime.State.ONLINE -> "在线"
+            Runtime.State.CONNECTING -> "连接中"
+            Runtime.State.RECONNECTING -> "重连中"
+            Runtime.State.ERROR -> "出错"
+            Runtime.State.STOPPED -> "已停止"
+        }
+        tvDetail.text = snap.detail.ifBlank { "—" }
+        tvRecv.text = snap.received.toString()
+        tvSent.text = snap.sent.toString()
+        tvFails.text = snap.fails.toString()
+        val sec = if (snap.since > 0) (System.currentTimeMillis() - snap.since) / 1000 else 0
+        tvDur.text = when (snap.state) {
+            Runtime.State.ONLINE -> "已在线 ${fmt(sec)}"
+            Runtime.State.STOPPED -> "服务未运行"
+            else -> "${fmt(sec)} 前开始尝试"
+        }
+        // 面板本身不设 contentDescription：否则 TalkBack 只念一句摘要，
+        // 摸不到「重连」「收起」这些真正的操作。可读性交给子控件。
+        contentDescription = null
+    }
+
+    private fun fmt(sec: Long): String = when {
+        sec < 60 -> "${sec}秒"
+        sec < 3600 -> "${sec / 60}分${sec % 60}秒"
+        else -> "${sec / 3600}小时${(sec % 3600) / 60}分"
     }
 
     fun startTicking() {
         stopTicking()
         val r = object : Runnable {
             override fun run() {
-                invalidate()
-                postDelayed(this, 500)
+                refresh()
+                postDelayed(this, 1000)
             }
         }
         ticker = r
@@ -392,204 +744,36 @@ private class PanelView(
         ticker?.let { removeCallbacks(it) }
         ticker = null
     }
-    /**
-     * 外部强制释放：面板可能从未 attach 过（用户没点开就退服务），
-     * 那种情况下 onDetachedFromWindow 不会来，这里主动退订。
-     */
+
+    /** 展开时主动播报一次，读屏用户不用去摸索 */
+    fun announceState() {
+        refresh()
+        val snap = Runtime.snap.value
+        announceForAccessibility(
+            "运行面板已展开，" + tvState.text + "，" + tvDetail.text +
+                "，收到 " + snap.received + "，发送 " + snap.sent + "，失败 " + snap.fails
+        )
+    }
+
     fun release() {
         stopTicking()
         canceled = true
         cancel?.invoke()
         cancel = null
     }
-    private var canceled = false
+
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         if (canceled) return
         cancel?.invoke()
-        cancel = Runtime.addListener { post { invalidate() } }
+        cancel = Runtime.addListener { post { refresh() } }
+        refresh()
     }
+
     override fun onDetachedFromWindow() {
-        // removeView 只是暂时移出（收起），不是销毁：退订即可，canceled 保持 false，
-        // 下次 addView 回来时 onAttachedToWindow 会重新注册。
         cancel?.invoke()
         cancel = null
         stopTicking()
         super.onDetachedFromWindow()
-    }
-    override fun onDraw(canvas: Canvas) {
-        val w = width.toFloat()
-        val h = height.toFloat()
-        val pad = 14 * d
-        val radius = 18 * d
-
-        canvas.drawRoundRect(
-            0f, 0f, w, h, radius, radius,
-            Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xF0151023.toInt() }
-        )
-        canvas.drawRoundRect(
-            0f, 0f, w, h, radius, radius,
-            Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                style = Paint.Style.STROKE
-                strokeWidth = 1.2f * d
-                color = 0xFF2E2743.toInt()
-            }
-        )
-
-        val snap = Runtime.snap.value
-        val accent = accentOf(snap.state)
-
-        var y = pad + 4 * d
-
-        // 标题行：状态点 + 名字
-        canvas.drawCircle(
-            pad + 4 * d, y + 5 * d, 4 * d,
-            Paint(Paint.ANTI_ALIAS_FLAG).apply { color = accent }
-        )
-        canvas.drawText(
-            snap.botName.ifBlank { "知微" }, pad + 14 * d, y + 9 * d,
-            Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = 0xFFF4F2FA.toInt()
-                textSize = 13 * d
-                isFakeBoldText = true
-            }
-        )
-
-        // 右上角 X：收起回小球（不是销毁窗口）
-        val xc = w - pad - 6 * d
-        val xr = 5 * d
-        val xPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0xFF9B95B3.toInt()
-            strokeWidth = 1.8f * d
-            style = Paint.Style.STROKE
-            strokeCap = Paint.Cap.ROUND
-        }
-        canvas.drawLine(xc - xr, y + 5 * d - xr, xc + xr, y + 5 * d + xr, xPaint)
-        canvas.drawLine(xc + xr, y + 5 * d - xr, xc - xr, y + 5 * d + xr, xPaint)
-        hit[0].set(xc - 14 * d, y - 9 * d, xc + 14 * d, y + 19 * d)
-
-        y += 26 * d
-
-        // 状态 + 详情
-        val stateText = when (snap.state) {
-            Runtime.State.ONLINE -> "在线"
-            Runtime.State.CONNECTING -> "连接中"
-            Runtime.State.RECONNECTING -> "重连中"
-            Runtime.State.ERROR -> "出错"
-            Runtime.State.STOPPED -> "已停止"
-        }
-        canvas.drawText(
-            stateText, pad, y,
-            Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = accent
-                textSize = 11 * d
-                isFakeBoldText = true
-            }
-        )
-        canvas.drawText(
-            snap.detail.take(14), pad + 40 * d, y,
-            Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = 0xFF9B95B3.toInt()
-                textSize = 10 * d
-            }
-        )
-
-        y += 18 * d
-
-        // 三格数据
-        val cellW = (w - pad * 2) / 3f
-        val cells = listOf(
-            "收到" to snap.received.toString(),
-            "发送" to snap.sent.toString(),
-            "失败" to snap.fails.toString()
-        )
-        cells.forEachIndexed { i, pair ->
-            val cx = pad + cellW * i
-            canvas.drawText(
-                pair.first, cx, y,
-                Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = 0xFF67607E.toInt()
-                    textSize = 9 * d
-                }
-            )
-            canvas.drawText(
-                pair.second, cx, y + 18 * d,
-                Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = 0xFFF4F2FA.toInt()
-                    textSize = 15 * d
-                    isFakeBoldText = true
-                }
-            )
-        }
-
-        y += 34 * d
-
-        // 静默/在线时长：最能反映"是不是假在线"
-        val dur = if (snap.since > 0) (System.currentTimeMillis() - snap.since) / 1000 else 0
-        val durText = when (snap.state) {
-            Runtime.State.ONLINE -> "已在线 ${fmt(dur)}"
-            Runtime.State.STOPPED -> "服务未运行"
-            else -> "${snap.detail.take(18)} · ${fmt(dur)}"
-        }
-        canvas.drawText(
-            durText, pad, y,
-            Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = 0xFF9B95B3.toInt()
-                textSize = 10 * d
-            }
-        )
-
-        y += 16 * d
-
-        // 底部两个按钮
-        val btnH = 28 * d
-        val gap = 8 * d
-        val btnW = (w - pad * 2 - gap) / 2f
-        val reconnectRect = RectF(pad, y, pad + btnW, y + btnH)
-        val collapseRect = RectF(pad + btnW + gap, y, w - pad, y + btnH)
-        hit[1].set(reconnectRect)
-        hit[2].set(collapseRect)
-
-        canvas.drawRoundRect(
-            reconnectRect, btnH / 2, btnH / 2,
-            Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFFF5C9D.toInt() }
-        )
-        canvas.drawRoundRect(
-            collapseRect, btnH / 2, btnH / 2,
-            Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                style = Paint.Style.STROKE
-                strokeWidth = 1.2f * d
-                color = 0xFF443A62.toInt()
-            }
-        )
-
-        val btnText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            textSize = 11 * d
-            textAlign = Paint.Align.CENTER
-            isFakeBoldText = true
-        }
-        btnText.color = 0xFF12060D.toInt()
-        canvas.drawText("重连", reconnectRect.centerX(), reconnectRect.centerY() + 4 * d, btnText)
-        btnText.color = 0xFF9B95B3.toInt()
-        canvas.drawText("收起", collapseRect.centerX(), collapseRect.centerY() + 4 * d, btnText)
-    }
-
-    private fun fmt(sec: Long): String = when {
-        sec < 60 -> "${sec}s"
-        sec < 3600 -> "${sec / 60}m${sec % 60}s"
-        else -> "${sec / 3600}h${(sec % 3600) / 60}m"
-    }
-
-    override fun onTouchEvent(e: MotionEvent): Boolean {
-        if (e.actionMasked == MotionEvent.ACTION_UP) {
-            val x = e.x
-            val y = e.y
-            when {
-                hit[0].contains(x, y) -> onCollapse()
-                hit[1].contains(x, y) -> BotService.reconnect(context)
-                hit[2].contains(x, y) -> onCollapse()
-            }
-        }
-        return true
     }
 }

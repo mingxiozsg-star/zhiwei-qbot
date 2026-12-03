@@ -6,7 +6,7 @@ package com.zhiwei.qbot.core
  */
 object AppInfo {
 
-    const val VERSION = "1.6.3"
+    const val VERSION = "1.6.4"
 
     const val REPO = "https://github.com/mingxiozsg-star/zhiwei-qbot"
     const val OWNER = "https://github.com/mingxiozsg-star"
